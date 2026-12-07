@@ -8,6 +8,16 @@
     <header class="chat-header">
       <div class="brand"><span class="brand-dot"></span> Redis 实时聊天室</div>
       <div class="header-right">
+        <details id="metricsCard" class="metrics">
+          <summary class="metrics-toggle">架构监控</summary>
+          <div class="metrics-body">
+            <div class="metric"><span>热窗口</span><b id="mHot">-</b></div>
+            <div class="metric"><span>待归档队列</span><b id="mQueue">-</b></div>
+            <div class="metric"><span>MySQL 已归档</span><b id="mArchived">-</b></div>
+            <div class="metric"><span>持久层</span><b id="mPersistent">-</b></div>
+            <div class="metric-foot" id="mUpdated">--:--:--</div>
+          </div>
+        </details>
         <span class="me" title="{{ nickname }}">我：{{ nickname }}</span>
         <form method="post" action="{{ url_for('logout') }}">
           <button class="btn btn-ghost" type="submit">退出登录</button>
@@ -71,6 +81,11 @@
   const onlineList = document.getElementById("onlineList");
   const onlineCount = document.getElementById("onlineCount");
   const toastEl = document.getElementById("toast");
+  const mHot = document.getElementById("mHot");
+  const mQueue = document.getElementById("mQueue");
+  const mArchived = document.getElementById("mArchived");
+  const mPersistent = document.getElementById("mPersistent");
+  const mUpdated = document.getElementById("mUpdated");
 
   const seen = new Set();
   let oldestId = null;    // 历史翻页游标：已加载的最小 MySQL 主键 id
@@ -303,10 +318,34 @@
     }
   }
 
+  // ---------- 轮询：架构监控指标 ----------
+  async function pollMetrics() {
+    try {
+      const resp = await fetch("/api/metrics");
+      if (resp.status === 401) {
+        window.location.href = "/login?expired=1";
+        return;
+      }
+      const data = await resp.json();
+      if (!data.ok) return;
+      mHot.textContent = data.hot_len + " / " + data.hot_max;
+      mQueue.textContent = data.archive_pending + "（处理中 " + data.archive_processing + "）";
+      mArchived.textContent = data.archived_total;
+      mPersistent.textContent = data.persistent_ok ? "正常" : "降级";
+      mPersistent.className = data.persistent_ok ? "ok" : "bad";
+      mUpdated.textContent = "更新于 " + data.updated_at;
+    } catch (err) {
+      /* 网络抖动忽略，下一轮继续 */
+    }
+  }
+
   window.setInterval(function () {
     pollMessages();
     pollOnline();
+    pollMetrics();
   }, 3000);
+
+  pollMetrics();
 })();
 </script>
 {% endblock %}

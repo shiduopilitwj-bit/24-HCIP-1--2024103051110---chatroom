@@ -86,6 +86,30 @@
       padding: 14px 20px; border-bottom: 1px solid #eef2f8; background: #fff;
     }
     .header-right { display: flex; align-items: center; gap: 12px; }
+
+    /* ---------- 架构监控卡片（右上角可折叠） ---------- */
+    .metrics { position: relative; }
+    .metrics-toggle {
+      list-style: none; cursor: pointer; user-select: none;
+      font-size: 12px; font-weight: 600; color: #4338ca;
+      background: #eef2ff; border: 1px solid #e0e7ff;
+      border-radius: 999px; padding: 6px 12px;
+    }
+    .metrics-toggle::-webkit-details-marker { display: none; }
+    .metrics-toggle::before { content: "▸ "; }
+    .metrics[open] .metrics-toggle::before { content: "▾ "; }
+    .metrics-body {
+      position: absolute; right: 0; top: calc(100% + 8px);
+      width: 230px; background: #fff; z-index: 30;
+      border: 1px solid #e8edf6; border-radius: 12px;
+      box-shadow: 0 14px 34px rgba(15, 23, 42, .14);
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .metric { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #64748b; }
+    .metric b { color: #1f2937; font-weight: 600; }
+    .metric b.ok { color: #16a34a; }
+    .metric b.bad { color: #dc2626; }
+    .metric-foot { font-size: 11px; color: #94a3b8; text-align: right; }
     .me {
       font-size: 13px; color: #64748b; background: #f1f5f9;
       padding: 6px 12px; border-radius: 999px; max-width: 220px;

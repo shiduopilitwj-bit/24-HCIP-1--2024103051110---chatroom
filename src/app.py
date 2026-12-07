@@ -177,6 +177,11 @@ def create_app():
         snapshot = online_service.get_online_snapshot()
         return jsonify({"ok": True, "users": snapshot["users"], "count": snapshot["count"]})
 
+    @app.route("/api/metrics")
+    def api_metrics():
+        """架构监控接口：热窗口长度、待归档队列长度、MySQL 已归档总数、持久层状态。"""
+        return jsonify(health_service.metrics())
+
     @app.errorhandler(500)
     def internal_error(_exc):
         """统一异常兜底：避免把堆栈暴露给用户。"""
