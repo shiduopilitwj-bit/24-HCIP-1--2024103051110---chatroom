@@ -21,6 +21,7 @@ dump.rdb
 # 测试与临时产物
 .pytest_cache/
 .tmp/
+check.txt
 
 # 项目二已独立到 NoSQLshixun-2- 仓库，本仓库不再跟踪
 project2_mongo_emp/
