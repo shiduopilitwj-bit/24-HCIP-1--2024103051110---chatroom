@@ -4,7 +4,7 @@
 
 - 存储组合：MySQL 8.0（权威持久层）+ Redis 5.0+（实时缓存与状态层）
 - 架构模式：分层单体架构 + 旁路缓存（Cache-Aside）+ 热冷分层存储
-- 写路径：请求内只写 Redis，后台异步 Worker 幂等归档到 MySQL（3 秒内落库）
+- 写路径：单条 Lua 脚本原子写 Redis，后台 Worker 从 Redis 安全队列幂等归档到 MySQL（3 秒内落库，进程崩溃零丢失）
 
 ## 目录结构
 
@@ -90,10 +90,26 @@ python tests/bench_test.py
 | --- | --- | --- | --- |
 | `chat:nicknames` | Set | 昵称原子去重 | 不过期 |
 | `chat:token:<token>` | String | 会话令牌 | TTL 1800s，滑动续期 |
-| `chat:hot_msgs` | List | 最近消息热窗口（最多 200 条） | 不过期，每次写入 `LTRIM 0 199` |
+| `chat:hot_msgs` | List | 最近消息热窗口（最多 200 条） | 不过期，Lua 内 `LTRIM 0 199` |
 | `chat:online` | Set | 在线昵称集合 | 不过期（登出/超时清理） |
 | `chat:active` | Hash | 昵称 → 最后活跃时间戳 | 不过期 |
 | `chat:limit:<nickname>:<md5>` | String | 防刷屏标记 | TTL 120s |
+| `chat:archive_queue` | List | 归档安全队列（待归档任务） | 不过期，消费后移除 |
+| `chat:archive_processing` | List | 归档处理中（`RPOPLPUSH` 取出即登记） | 不过期，成功后 `LREM` |
+| `chat:lock:refill` | String | 热窗口回源互斥锁 | TTL 3s |
+
+## 接口一览
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /login` | 昵称登录（`SADD` 原子占位），签发 Token Cookie |
+| `POST /logout` | 登出，清理 Token 与在线状态 |
+| `GET /chat` | 聊天室页面（服务端渲染首屏） |
+| `GET /api/messages` | 最近 20 条消息 + 持久层状态 |
+| `POST /api/send` | 发送消息（Lua 原子：限流 + 热窗口 + 裁剪 + 活跃 + 入归档队列） |
+| `GET /api/history?before_id=<id>` | 历史翻页，直接查 MySQL，主键 id 游标，每页 20 条 |
+| `GET /api/online` | 在线昵称列表与人数 |
+| `GET /api/metrics` | 架构监控：热窗口长度、待归档队列、MySQL 已归档总数、持久层状态 |
 
 ## 验收对照表
 
@@ -101,23 +117,28 @@ python tests/bench_test.py
 | --- | --- | --- | --- |
 | F1 昵称登录 | `services/auth_service.py` | `SADD` 单命令原子占位，重名拒绝；异步写 accounts + audit_logs；Token 写入 HttpOnly Cookie | `bench_test.py` 第 1 项：10 线程并发登录仅 1 次成功 |
 | F2 会话保持 | `services/auth_service.py` | `chat:token:*` TTL 1800，每次请求滑动续期；失效后页面/接口自动跳登录页 | 手动删除 Token 或等待 30 分钟后访问页面 |
-| F3 消息展示 | `services/message_service.py` | 读 Redis 热窗口取 20 条；为空时回源 MySQL 取最近 200 条回填（不灌全量） | 清空 Redis 后进入聊天室观察自动回填 |
-| F4 发送与限流 | `services/message_service.py`、`services/archive_worker.py` | ≤500 字；`SET NX EX 120` 防重复并返回剩余 TTL；先 LPUSH+LTRIM 再异步 `INSERT IGNORE` 归档 | `bench_test.py` 第 2/3/4 项；手动连发相同内容 |
+| F3 消息展示 | `services/message_service.py` | 读 Redis 热窗口取 20 条；为空时持 `chat:lock:refill` 互斥锁回源 MySQL 取最近 200 条回填（不灌全量） | 清空 Redis 后进入聊天室观察自动回填 |
+| F4 发送与限流 | `services/message_service.py`、`services/archive_worker.py` | ≤500 字；单条 Lua 脚本原子完成限流占位、LPUSH、LTRIM、刷新活跃、RPUSH 归档队列，命中限流返回剩余 TTL；Worker `RPOPLPUSH` 取出后批量 `INSERT IGNORE` | `bench_test.py` 第 2/3/4/5 项 |
 | F5 在线用户 | `services/online_service.py` | 在线人数与昵称列表实时轮询；登出立即清理；10 分钟无活跃自动清理 | 登出后刷新侧栏；等待或手动改旧 `chat:active` 时间戳 |
-| F6 历史翻页 | `services/message_service.py` | `/api/history` 直接查 MySQL，每页 20 条，最早一页提示 | 点击“加载更早的消息”直至提示 |
+| F6 历史翻页 | `services/message_service.py` | `/api/history?before_id=` 直接查 MySQL，主键 id 游标，每页 20 条，最早一页返回明确提示 | `bench_test.py` 第 6 项；页面点击“加载更早的消息” |
+| 归档可靠性 | `services/archive_worker.py` | Redis List 安全队列；Worker 启动时把 `processing` 残留任务搬回队列，进程被杀 / MySQL 宕机后零丢失追平 | 手动 `RPUSH` 任务到 `chat:archive_processing` 后重启服务 |
+| 架构监控 | `services/health_service.py`、`templates/chat.html` | `/api/metrics` 返回热窗口、归档队列、已归档总数、持久层状态；页面右上角可折叠【架构监控】卡片 | `bench_test.py` 第 7 项；页面右上角展开卡片 |
 | 故障降级 | `services/health_service.py`、模板 | MySQL 不可用时展示“持久层降级，历史消息暂不可查”，实时聊天继续 | 停掉 MySQL 后继续收发消息 |
-| 双库一致性 | `tests/rebuild_redis.py` | 清空 Redis 后从 MySQL 重建昵称与最近 200 条热消息，输出差异报告 | 运行脚本，要求差异为 0 |
+| 双库一致性 | `tests/rebuild_redis.py` | 清空 Redis 后从 MySQL 重建昵称与最近 200 条热消息，保留待归档任务，输出差异报告 | 运行脚本，要求差异为 0 |
 | 性能 | `tests/bench_test.py` | 发送接口 P95 < 100ms；消息落库时延 P95 < 3s；热窗口 ≤ 200 | 运行脚本查看报告 |
 
 ## 架构红线自查
 
 1. **分层隔离**：`src/app.py` 与 `src/templates/*` 中没有任何 pymysql / redis / pymongo 调用，
    全部数据读写经由 `src/services/`。
-2. **禁止跨库直接双写**：请求线程只写 Redis，MySQL 写入统一由 `archive_worker` 异步完成。
-3. **可解释性**：核心函数均配有中文注释（占位、限流、回填、清理、归档、幂等）。
+2. **禁止跨库直接双写**：请求线程只写 Redis（单条 Lua 脚本），MySQL 写入统一由 `archive_worker` 异步完成。
+3. **可解释性**：核心函数均配有中文注释（占位、Lua 原子脚本、安全队列、回源锁、id 游标、清理、归档、幂等）。
 
 ## 说明
 
 - 昵称为“账号”语义：登录即注册，昵称在 `chat:nicknames` 中永久保留，登出不会释放昵称。
-- 归档队列为进程内内存队列，MySQL 故障期间任务会重试（最多 20 次），恢复后自动补齐。
+- 归档队列为 Redis List（`chat:archive_queue` / `chat:archive_processing`），
+  进程崩溃不会丢任务；Worker 重启时自动把处理中残留任务搬回队列追平。
+- 入队用 `RPUSH`、出队用 `RPOPLPUSH`（LIFO），Worker 每轮抽干队列后按 `created_at` 升序排序再入库，
+  以保证 MySQL 自增 id 与消息时间顺序一致（id 游标分页依赖该顺序）。
 - 详细架构与数据流向见 [docs/architecture.md](docs/architecture.md)。

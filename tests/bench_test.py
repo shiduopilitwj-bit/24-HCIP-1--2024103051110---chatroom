@@ -2,9 +2,12 @@
 
 验收项：
     1) 10 线程并发登录同一昵称，验证仅 1 次成功（SADD 原子占位）；
-    2) 连续发送 300 条消息，验证 Redis 热窗口长度不超过 200（LTRIM 0 199）；
+    2) 连续发送 300 条消息，验证 Redis 热窗口长度不超过 200（Lua 内 LTRIM 0 199）；
     3) 累计 1000 条消息，统计发送接口 P95 响应时间（要求 < 100ms）；
-    4) 统计消息落库时延（从发出请求到 MySQL 可见，要求 P95 < 3s）。
+    4) 统计消息落库时延（从发出请求到 MySQL 可见，要求 P95 < 3s）；
+    5) 同一昵称相同内容 120 秒内重复发送，验证 Lua 限流返回剩余 TTL；
+    6) /api/history 主键 id 游标分页：每页 <= 20、页间 id 严格递减、最早一页有提示；
+    7) /api/metrics 架构监控接口可用，且归档队列最终归零。
 
 落库时延的测量方式：
     发送期间由后台监控线程持续轮询 MySQL（每 50ms 一次），
@@ -32,11 +35,14 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 HOT_KEY = "chat:hot_msgs"
+QUEUE_KEY = "chat:archive_queue"
+PROCESSING_KEY = "chat:archive_processing"
 HOT_MAX = 200
 LOGIN_THREADS = 10
 SEQ_MESSAGES = 300
 TOTAL_MESSAGES = 1000
 CONCURRENT_WORKERS = 10
+HISTORY_PAGE_SIZE = 20
 
 SEND_P95_LIMIT_MS = 100.0
 LANDING_P95_LIMIT_S = 3.0
@@ -238,6 +244,102 @@ class LandingMonitor:
 
 
 # ---------------------------------------------------------------------------
+# 4) Lua 限流 / id 游标分页 / 架构监控
+# ---------------------------------------------------------------------------
+def test_rate_limit(base_url, cookie):
+    """同一昵称相同内容连发两次，第二次应被 Lua 限流并返回剩余 TTL。"""
+    session = requests.Session()
+    session.cookies.set("chat_token", cookie)
+    content = "ratelimit-%s" % uuid.uuid4().hex[:8]
+
+    first = session.post(base_url + "/api/send", json={"content": content}, timeout=10)
+    second = session.post(base_url + "/api/send", json={"content": content}, timeout=10)
+
+    ok = first.status_code == 200 and second.status_code == 400
+    ttl = 0
+    if second.status_code == 400:
+        ttl = int((second.json() or {}).get("ttl") or 0)
+        ok = ok and ttl > 0
+    return ok, ttl
+
+
+def test_history_cursor(base_url, cookie):
+    """校验 /api/history 主键 id 游标分页：页间 id 严格递减、最早一页有提示。"""
+    session = requests.Session()
+    session.cookies.set("chat_token", cookie)
+
+    resp = session.get(base_url + "/api/history", timeout=10)
+    if resp.status_code != 200:
+        return False, "首页请求失败：%s" % resp.status_code
+    page1 = resp.json()
+    ids1 = [m.get("id") for m in page1.get("messages") or []]
+    if not ids1:
+        return False, "首页为空"
+    if len(ids1) > HISTORY_PAGE_SIZE or ids1 != sorted(ids1, reverse=True):
+        return False, "首页条数或顺序异常"
+
+    cursor = page1.get("next_before_id")
+    resp2 = session.get(
+        base_url + "/api/history", params={"before_id": cursor}, timeout=10
+    )
+    if resp2.status_code != 200:
+        return False, "第二页请求失败：%s" % resp2.status_code
+    page2 = resp2.json()
+    ids2 = [m.get("id") for m in page2.get("messages") or []]
+    if ids2 and max(ids2) >= min(ids1):
+        return False, "第二页 id 未严格小于第一页"
+    if page2.get("has_more"):
+        return True, "首页 %d 条 / 第二页 %d 条，id 严格递减" % (len(ids1), len(ids2))
+    if not page2.get("earliest") or not page2.get("tip"):
+        return False, "最早一页缺少明确提示"
+    return True, "首页 %d 条 / 第二页 %d 条，已到最早并返回提示" % (len(ids1), len(ids2))
+
+
+def test_metrics(base_url, cookie):
+    """校验 /api/metrics 返回监控指标，且归档队列最终排空。
+
+    归档为异步消费，这里最多等待 5 秒让 Worker 排空队列。
+    """
+    session = requests.Session()
+    session.cookies.set("chat_token", cookie)
+
+    data = None
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        resp = session.get(base_url + "/api/metrics", timeout=10)
+        if resp.status_code != 200:
+            return False, "状态码 %s" % resp.status_code
+        data = resp.json()
+        if not data.get("archive_pending") and not data.get("archive_processing"):
+            break
+        time.sleep(0.2)
+
+    required = (
+        "hot_len",
+        "hot_max",
+        "archive_pending",
+        "archive_processing",
+        "archived_total",
+        "persistent_ok",
+    )
+    missing = [field for field in required if field not in data]
+    if missing:
+        return False, "缺少字段 %s" % missing
+    if data["hot_len"] > data["hot_max"]:
+        return False, "热窗口超限 %d" % data["hot_len"]
+    if data["archive_pending"] or data["archive_processing"]:
+        return False, "归档队列未排空（待处理 %d / 处理中 %d）" % (
+            data["archive_pending"],
+            data["archive_processing"],
+        )
+    return True, "热窗口 %d/%d，已归档 %d，队列已排空" % (
+        data["hot_len"],
+        data["hot_max"],
+        data["archived_total"],
+    )
+
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 def main():
@@ -363,7 +465,30 @@ def main():
     if missing:
         print("    未落库样例：%s" % missing[:5])
 
-    all_pass = login_pass and hot_pass and send_pass and landing_pass
+    # ---- 5) Lua 限流 ----
+    limit_ok, limit_ttl = test_rate_limit(base_url, cookie)
+    print(
+        "[5] 相同内容 120 秒内重复发送：第二次被拒绝并返回剩余 TTL = %d 秒 → %s"
+        % (limit_ttl, "PASS" if limit_ok else "FAIL")
+    )
+
+    # ---- 6) id 游标分页 ----
+    cursor_ok, cursor_msg = test_history_cursor(base_url, cookie)
+    print("[6] 历史 id 游标分页：%s → %s" % (cursor_msg, "PASS" if cursor_ok else "FAIL"))
+
+    # ---- 7) 架构监控接口 ----
+    metrics_ok, metrics_msg = test_metrics(base_url, cookie)
+    print("[7] /api/metrics：%s → %s" % (metrics_msg, "PASS" if metrics_ok else "FAIL"))
+
+    all_pass = (
+        login_pass
+        and hot_pass
+        and send_pass
+        and landing_pass
+        and limit_ok
+        and cursor_ok
+        and metrics_ok
+    )
     print("=" * 66)
     print("压测结论：%s" % ("全部通过 [PASS]" if all_pass else "存在未通过项 [FAIL]"))
     print("=" * 66)

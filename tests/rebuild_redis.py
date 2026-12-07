@@ -5,6 +5,9 @@
     chat:nicknames 与最近 200 条 chat:hot_msgs，最后执行双库比对并输出差异报告，
     正常情况下差异应为 0。
 
+    归档安全队列（chat:archive_queue / chat:archive_processing）中的待归档任务
+    会在清空前导出、清空后原样恢复，避免模拟故障时把尚未落库的消息一起丢掉。
+
 用法：
     python tests/rebuild_redis.py          # 交互确认后执行
     python tests/rebuild_redis.py --yes    # 跳过确认（用于自动化验收）
@@ -30,6 +33,8 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 HOT_KEY = "chat:hot_msgs"
 NICKNAMES_KEY = "chat:nicknames"
 ONLINE_KEY = "chat:online"
+QUEUE_KEY = "chat:archive_queue"
+PROCESSING_KEY = "chat:archive_processing"
 HOT_MAX = 200
 
 
@@ -81,18 +86,23 @@ def fetch_account_nicknames(conn):
 
 
 def fetch_latest_messages(conn):
-    """取最新 200 条消息（新 -> 旧）。"""
+    """取最新 200 条消息（新 -> 旧），按主键 id 倒序（与 id 游标分页一致）。"""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT msg_uuid, nickname, content, created_at FROM messages "
-            "ORDER BY created_at DESC, id DESC LIMIT %s",
+            "SELECT id, msg_uuid, nickname, content, created_at FROM messages "
+            "ORDER BY id DESC LIMIT %s",
             (HOT_MAX,),
         )
         return cur.fetchall()
 
 
-def rebuild(rds, nicknames, rows):
-    """清空后重建昵称集合与热消息窗口。"""
+def dump_pending_tasks(rds):
+    """导出归档安全队列中的待归档任务（含处理中），用于清空后原样恢复。"""
+    return rds.lrange(QUEUE_KEY, 0, -1) + rds.lrange(PROCESSING_KEY, 0, -1)
+
+
+def rebuild(rds, nicknames, rows, pending_tasks=None):
+    """清空后重建昵称集合与热消息窗口，并恢复待归档任务。"""
     rds.flushdb()
 
     if nicknames:
@@ -103,6 +113,7 @@ def rebuild(rds, nicknames, rows):
         # 由旧到新 LPUSH，使最新消息位于表头
         for row in reversed(rows):
             payload = {
+                "id": row["id"],
                 "msg_uuid": row["msg_uuid"],
                 "nickname": row["nickname"],
                 "content": row["content"],
@@ -111,8 +122,11 @@ def rebuild(rds, nicknames, rows):
             pipe.lpush(HOT_KEY, json.dumps(payload, ensure_ascii=False))
         pipe.execute()
 
+    if pending_tasks:
+        rds.rpush(QUEUE_KEY, *pending_tasks)
 
-def reconcile(rds, mysql_nicknames, mysql_rows):
+
+def reconcile(rds, mysql_nicknames, mysql_rows, restored_tasks=0):
     """双库对账：昵称集合 + 热消息列表（含顺序）。返回差异条数。"""
     redis_nicknames = set(rds.smembers(NICKNAMES_KEY))
     mysql_nickname_set = set(mysql_nicknames)
@@ -134,6 +148,8 @@ def reconcile(rds, mysql_nicknames, mysql_rows):
     )
 
     online_count = rds.scard(ONLINE_KEY)
+    queue_len = rds.llen(QUEUE_KEY)
+    processing_len = rds.llen(PROCESSING_KEY)
 
     print("=" * 62)
     print("Redis 重建与双库对账报告")
@@ -145,6 +161,8 @@ def reconcile(rds, mysql_nicknames, mysql_rows):
     print("MySQL 最近消息数        : %d" % len(mysql_uuids))
     print("Redis 热窗口长度        : %d（要求 <= %d）" % (len(redis_uuids), HOT_MAX))
     print("热窗口顺序/内容差异     : %d" % position_diff)
+    print("待归档队列（已保留）    : %d 条（恢复 %d 条，处理中 %d 条）"
+          % (queue_len, restored_tasks, processing_len))
     print("在线状态（已清空）      : %d 人" % online_count)
 
     diff_total = len(only_redis) + len(only_mysql) + position_diff
@@ -195,11 +213,14 @@ def main():
         print("读取 MySQL：账号 %d 条，消息 %d 条" % (account_total, message_total))
         nicknames = fetch_account_nicknames(conn)
         rows = fetch_latest_messages(conn)
+        pending_tasks = dump_pending_tasks(rds)
+        if pending_tasks:
+            print("已导出待归档任务 %d 条，清空后将原样恢复" % len(pending_tasks))
 
-        rebuild(rds, nicknames, rows)
+        rebuild(rds, nicknames, rows, pending_tasks)
         print("已清空 Redis 并完成重建：昵称 %d 个，热消息 %d 条" % (len(nicknames), len(rows)))
 
-        diff = reconcile(rds, nicknames, rows)
+        diff = reconcile(rds, nicknames, rows, len(pending_tasks))
         return 0 if diff == 0 else 1
     finally:
         conn.close()
