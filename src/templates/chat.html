@@ -1,0 +1,318 @@
+{% extends "base.html" %}
+
+{% block title %}聊天室 · {{ nickname }}{% endblock %}
+
+{% block body %}
+<div class="chat-page">
+  <div class="chat-card">
+    <header class="chat-header">
+      <div class="brand"><span class="brand-dot"></span> Redis 实时聊天室</div>
+      <div class="header-right">
+        <span class="me" title="{{ nickname }}">我：{{ nickname }}</span>
+        <form method="post" action="{{ url_for('logout') }}">
+          <button class="btn btn-ghost" type="submit">退出登录</button>
+        </form>
+      </div>
+    </header>
+
+    <div id="degradeBanner" class="banner{% if persistent_ok %} hidden{% endif %}">
+      持久层降级，历史消息暂不可查；实时聊天与在线状态不受影响。
+    </div>
+
+    <div class="chat-body">
+      <main class="chat-main">
+        <div class="history-bar">
+          <button id="loadMoreBtn" class="load-more" type="button">加载更早的消息</button>
+          <span id="historyTip" class="history-tip hidden">已经到最早的消息了</span>
+        </div>
+
+        <div id="msgList" class="msg-list" aria-live="polite"></div>
+
+        <form id="sendForm" class="composer">
+          <input id="msgInput" maxlength="500" placeholder="说点什么…（Enter 发送，单条最多 500 字）"
+                 autocomplete="off" autofocus>
+          <button id="sendBtn" class="btn btn-primary" type="submit">发送</button>
+        </form>
+      </main>
+
+      <aside class="chat-side">
+        <div class="side-title">
+          在线用户
+          <span id="onlineCount" class="count">{{ online.count }}</span>
+        </div>
+        <ul id="onlineList" class="online-list">
+          {% for name in online.users %}
+          <li><span class="dot"></span><span>{{ name }}</span></li>
+          {% endfor %}
+        </ul>
+        <p class="side-hint">10 分钟无活动将自动离线；登出后立即清除在线状态。</p>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const NICK = {{ nickname | tojson }};
+  const INITIAL = {{ messages | tojson }};
+  const INITIAL_PERSISTENT = {{ 'true' if persistent_ok else 'false' }};
+
+  const listEl = document.getElementById("msgList");
+  const formEl = document.getElementById("sendForm");
+  const inputEl = document.getElementById("msgInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const loadMoreBtn = document.getElementById("loadMoreBtn");
+  const historyTip = document.getElementById("historyTip");
+  const banner = document.getElementById("degradeBanner");
+  const onlineList = document.getElementById("onlineList");
+  const onlineCount = document.getElementById("onlineCount");
+  const toastEl = document.getElementById("toast");
+
+  const seen = new Set();
+  let oldest = null;      // 当前已展示消息中最早的时间，作为翻页游标
+  let hasMore = true;     // 是否还有更早的历史
+  let sending = false;
+
+  function formatTime(value) {
+    if (!value) return "";
+    return value.length >= 19 ? value.slice(11, 19) : value;
+  }
+
+  function isNearBottom() {
+    return listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 80;
+  }
+
+  function scrollToBottom() {
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function showToast(text) {
+    toastEl.textContent = text;
+    toastEl.classList.remove("hidden");
+    window.clearTimeout(showToast.timer);
+    showToast.timer = window.setTimeout(function () {
+      toastEl.classList.add("hidden");
+    }, 2600);
+  }
+
+  function setBanner(degraded) {
+    banner.classList.toggle("hidden", !degraded);
+    if (degraded) {
+      loadMoreBtn.disabled = true;
+      loadMoreBtn.textContent = "历史消息不可用";
+    } else if (hasMore) {
+      loadMoreBtn.disabled = false;
+      loadMoreBtn.textContent = "加载更早的消息";
+    }
+  }
+
+  // 渲染一条消息；prepend=true 表示插入列表顶部（更早的消息）
+  function renderMessage(msg, prepend) {
+    if (!msg || !msg.msg_uuid || seen.has(msg.msg_uuid)) return false;
+    seen.add(msg.msg_uuid);
+
+    const wrap = document.createElement("div");
+    wrap.className = "msg" + (msg.nickname === NICK ? " mine" : "");
+
+    const meta = document.createElement("div");
+    meta.className = "msg-meta";
+    const nick = document.createElement("span");
+    nick.className = "msg-nick";
+    nick.textContent = msg.nickname || "匿名";
+    const time = document.createElement("span");
+    time.textContent = formatTime(msg.created_at);
+    meta.appendChild(nick);
+    meta.appendChild(time);
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+    bubble.textContent = msg.content || "";
+
+    wrap.appendChild(meta);
+    wrap.appendChild(bubble);
+    if (prepend) {
+      listEl.insertBefore(wrap, listEl.firstChild);
+    } else {
+      listEl.appendChild(wrap);
+    }
+    return true;
+  }
+
+  function renderOnline(data) {
+    onlineCount.textContent = data.count || 0;
+    onlineList.innerHTML = "";
+    (data.users || []).forEach(function (name) {
+      const li = document.createElement("li");
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const span = document.createElement("span");
+      span.textContent = name;
+      li.appendChild(dot);
+      li.appendChild(span);
+      onlineList.appendChild(li);
+    });
+  }
+
+  function appendIncoming(messages) {
+    if (!messages || !messages.length) return;
+    const stick = isNearBottom();
+    // 接口返回“新 -> 旧”，反转后按时间顺序追加到末尾
+    messages.slice().reverse().forEach(function (msg) {
+      renderMessage(msg, false);
+    });
+    if (stick) scrollToBottom();
+  }
+
+  // ---------- 首屏渲染 ----------
+  INITIAL.slice().reverse().forEach(function (msg) {
+    renderMessage(msg, false);
+  });
+  if (INITIAL.length) {
+    oldest = INITIAL[INITIAL.length - 1].created_at;
+  }
+  if (!listEl.children.length) {
+    const tip = document.createElement("div");
+    tip.className = "empty-tip";
+    tip.textContent = "还没有消息，来说第一句话吧";
+    listEl.appendChild(tip);
+  }
+  scrollToBottom();
+  setBanner(!INITIAL_PERSISTENT);
+
+  // ---------- 发送消息 ----------
+  formEl.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const content = inputEl.value.trim();
+    if (!content || sending) return;
+
+    sending = true;
+    sendBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: content })
+      });
+      if (resp.status === 401) {
+        window.location.href = "/login?expired=1";
+        return;
+      }
+      const data = await resp.json();
+      if (data.ok) {
+        const emptyTip = listEl.querySelector(".empty-tip");
+        if (emptyTip) emptyTip.remove();
+        renderMessage(data.message, false);
+        inputEl.value = "";
+        scrollToBottom();
+      } else {
+        showToast(data.error || "发送失败");
+      }
+    } catch (err) {
+      showToast("网络异常，请稍后重试");
+    } finally {
+      sending = false;
+      sendBtn.disabled = false;
+      inputEl.focus();
+    }
+  });
+
+  // ---------- 历史翻页（直接查 MySQL）----------
+  loadMoreBtn.addEventListener("click", async function () {
+    if (!hasMore || loadMoreBtn.disabled) return;
+    loadMoreBtn.disabled = true;
+    loadMoreBtn.textContent = "加载中…";
+
+    try {
+      const query = oldest ? "?before=" + encodeURIComponent(oldest) : "";
+      const resp = await fetch("/api/history" + query);
+      if (resp.status === 401) {
+        window.location.href = "/login?expired=1";
+        return;
+      }
+      const data = await resp.json();
+      if (!data.ok) {
+        showToast(data.error || "历史消息暂不可查");
+        return;
+      }
+
+      const messages = data.messages || [];
+      if (!messages.length) {
+        hasMore = false;
+        historyTip.classList.remove("hidden");
+        loadMoreBtn.textContent = "已到最早";
+        return;
+      }
+
+      oldest = messages[messages.length - 1].created_at;
+      hasMore = Boolean(data.has_more);
+
+      const prevHeight = listEl.scrollHeight;
+      messages.slice().reverse().forEach(function (msg) {
+        renderMessage(msg, true);
+      });
+      // 保持用户当前阅读位置不跳动
+      listEl.scrollTop += listEl.scrollHeight - prevHeight;
+
+      const emptyTip = listEl.querySelector(".empty-tip");
+      if (emptyTip) emptyTip.remove();
+
+      if (!hasMore) {
+        historyTip.classList.remove("hidden");
+        loadMoreBtn.textContent = "已到最早";
+      } else {
+        loadMoreBtn.textContent = "加载更早的消息";
+        loadMoreBtn.disabled = false;
+      }
+    } catch (err) {
+      showToast("网络异常，请稍后重试");
+      loadMoreBtn.textContent = "加载更早的消息";
+      loadMoreBtn.disabled = false;
+    }
+  });
+
+  // ---------- 轮询：新消息 + 在线用户 ----------
+  async function pollMessages() {
+    try {
+      const resp = await fetch("/api/messages");
+      if (resp.status === 401) {
+        window.location.href = "/login?expired=1";
+        return;
+      }
+      const data = await resp.json();
+      if (!data.ok) return;
+      if (data.messages && data.messages.length) {
+        const emptyTip = listEl.querySelector(".empty-tip");
+        if (emptyTip) emptyTip.remove();
+      }
+      appendIncoming(data.messages);
+      setBanner(!data.persistent_ok);
+    } catch (err) {
+      /* 网络抖动忽略，下一轮继续 */
+    }
+  }
+
+  async function pollOnline() {
+    try {
+      const resp = await fetch("/api/online");
+      if (resp.status === 401) {
+        window.location.href = "/login?expired=1";
+        return;
+      }
+      const data = await resp.json();
+      if (data.ok) renderOnline(data);
+    } catch (err) {
+      /* 网络抖动忽略 */
+    }
+  }
+
+  window.setInterval(function () {
+    pollMessages();
+    pollOnline();
+  }, 3000);
+})();
+</script>
+{% endblock %}

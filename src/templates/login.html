@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}登录 · Redis 聊天室{% endblock %}
+
+{% block body %}
+<main class="login-page">
+  <section class="login-card">
+    <div class="brand"><span class="brand-dot"></span> Redis 实时聊天室</div>
+    <h1>加入聊天室</h1>
+    <p class="sub">MySQL 持久化 · Redis 实时缓存 · 热冷分层</p>
+
+    {% if expired %}
+    <div class="alert">会话已过期（30 分钟无操作），请重新登录。</div>
+    {% endif %}
+    {% if error %}
+    <div class="alert">{{ error }}</div>
+    {% endif %}
+
+    <form class="login-form" method="post" action="{{ url_for('login') }}">
+      <label for="nickname">昵称</label>
+      <input id="nickname" name="nickname" maxlength="32" placeholder="1~32 个字符"
+             autocomplete="off" autofocus required>
+      <button class="btn btn-primary" type="submit">进入聊天室</button>
+    </form>
+
+    <p class="hint">
+      昵称通过 Redis 原子占位完成注册，同一昵称不可重复登录；<br>
+      登录状态 30 分钟无操作自动失效。
+    </p>
+  </section>
+</main>
+{% endblock %}
