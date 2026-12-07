@@ -123,7 +123,7 @@ python tests/bench_test.py
 
 | 验收项 | 实现位置 | 说明 | 验证方式 |
 | --- | --- | --- | --- |
-| F1 昵称登录 | `services/auth_service.py` | `SADD` 单命令原子占位，重名拒绝；异步写 accounts + audit_logs；Token 写入 HttpOnly Cookie | `bench_test.py` 第 1 项：10 线程并发登录仅 1 次成功 |
+| F1 昵称登录 | `services/auth_service.py` | 单条 Lua 脚本原子完成：`SADD` 昵称占位（保证昵称唯一，别人抢不走）+ 在线占用判定 + 登记在线/活跃 + 签发 Token；已注册昵称**不在线时可再次登录**，仍在线则拒绝；异步写 accounts + audit_logs；Token 写入 HttpOnly Cookie | `bench_test.py` 第 1 项：10 线程并发登录仅 1 次成功；登出后用同一昵称可再次登录 |
 | F2 会话保持 | `services/auth_service.py` | `chat:token:*` TTL 1800，每次请求滑动续期；失效后页面/接口自动跳登录页 | 手动删除 Token 或等待 30 分钟后访问页面 |
 | F3 消息展示 | `services/message_service.py` | 读 Redis 热窗口取 20 条；为空时持 `chat:lock:refill` 互斥锁回源 MySQL 取最近 200 条回填（不灌全量） | 清空 Redis 后进入聊天室观察自动回填 |
 | F4 发送与限流 | `services/message_service.py`、`services/archive_worker.py` | ≤500 字；单条 Lua 脚本原子完成限流占位、LPUSH、LTRIM、刷新活跃、RPUSH 归档队列，命中限流返回剩余 TTL；Worker `RPOPLPUSH` 取出后批量 `INSERT IGNORE` | `bench_test.py` 第 2/3/4/5 项 |
@@ -148,6 +148,9 @@ python tests/bench_test.py
 ## 说明
 
 - 昵称为“账号”语义：登录即注册，昵称在 `chat:nicknames` 中永久保留，登出不会释放昵称。
+- 同一昵称可以再次登录：昵称已注册但当前不在线（已登出，或超过 10 分钟无活动）时允许重新登录并签发新 Token；
+  昵称仍在线时拒绝登录，避免顶号与冒用。判定与登记在线、签发令牌在同一段 Lua 脚本内原子完成，
+  因此 10 线程并发登录同一昵称依然只有 1 次成功。
 - 归档队列为 Redis List（`chat:archive_queue` / `chat:archive_processing`），
   进程崩溃不会丢任务；Worker 重启时自动把处理中残留任务搬回队列追平。
 - 入队用 `RPUSH`、出队用 `RPOPLPUSH`（LIFO），Worker 每轮抽干队列后按 `created_at` 升序排序再入库，

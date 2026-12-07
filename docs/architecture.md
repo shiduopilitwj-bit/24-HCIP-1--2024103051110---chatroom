@@ -55,16 +55,23 @@
 POST /login
   → auth_service.login()
       1) 校验昵称长度 1~32
-      2) Redis SADD chat:nicknames <nickname>   ← 单条命令原子占位
-           返回 1 → 占位成功；返回 0 → 昵称重复，拒绝
-      3) Pipeline：SET chat:token:<token> <nickname> EX 1800
-                   SADD chat:online <nickname>
-                   HSET chat:active <nickname> <now>
-      4) RPUSH chat:archive_queue：account（写 accounts 表）、audit（写 audit_logs 表）
+      2) 单条 Lua 脚本（EVAL，Redis 单线程原子执行）：
+           SADD chat:nicknames <nickname>
+             返回 1 → 首次注册，继续登录
+             返回 0 → 昵称已注册，再看 HGET chat:active <nickname>
+                        距今 < ACTIVE_TTL(600s) → 昵称在线占用，拒绝（防顶号/冒用）
+                        无记录或已超时           → 允许老用户再次登录
+           放行后同一脚本内继续：
+             SADD chat:online <nickname>
+             HSET chat:active <nickname> <now>
+             SET  chat:token:<token> <nickname> EX 1800
+      3) RPUSH chat:archive_queue：account（写 accounts 表）、audit（写 audit_logs 表）
   → 视图层把 Token 写入 HttpOnly Cookie
 ```
 
 请求线程只写 Redis，MySQL 由后台 Worker 写入，**不在一次请求内跨库直接双写**。
+“判重 → 判在线 → 登记在线 → 签发令牌”必须原子：若拆成多条命令，两个并发请求可能同时看到
+“昵称已注册但尚未标记在线”而双双放行，合并为一段 Lua 后该窗口不存在，并发下仍只有 1 次成功。
 
 ### 3.2 会话校验（F2）
 
@@ -217,7 +224,8 @@ AI 回复与用户消息共用同一条归档链路（`INSERT IGNORE` + `msg_uui
 
 ## 5. 一致性与幂等设计
 
-1. **昵称唯一**：Redis SADD 单命令原子占位，MySQL `accounts.nickname` 唯一索引兜底。
+1. **昵称唯一**：Redis SADD 单命令原子占位，MySQL `accounts.nickname` 唯一索引兜底；
+   已注册昵称在不在线时可再次登录，仍在线则拒绝，避免顶号与冒用。
 2. **发送原子性**：限流占位、热窗口写入、裁剪、活跃刷新、入归档队列在同一条 Lua 脚本中完成。
 3. **消息幂等**：`msg_uuid` 在生成时即写入消息体，归档使用 `INSERT IGNORE`，重试或重复消费都不会产生重复行。
 4. **归档零丢失**：任务先进入 Redis 队列，Worker 用 `RPOPLPUSH` 取出即登记到 processing，
