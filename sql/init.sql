@@ -60,3 +60,10 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   PRIMARY KEY (id),
   KEY idx_audit_logs_nickname_created (nickname, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='审计日志表';
+
+-- ----------------------------------------------------------------------------
+-- 预置系统账号：AI 助手（AI 回复以该昵称写入热窗口与消息表）
+-- 使用 INSERT IGNORE 保证脚本可重复执行
+-- ----------------------------------------------------------------------------
+INSERT IGNORE INTO accounts (nickname, created_at, last_login_at, status)
+VALUES ('AI助手', NOW(3), NOW(3), 1);

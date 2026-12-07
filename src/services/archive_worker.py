@@ -157,6 +157,18 @@ def _worker_loop():
             time.sleep(1.0)
 
 
+def _is_valid_message(payload):
+    """校验消息任务字段完整性，缺字段的任务直接丢弃，避免写入空行脏数据。"""
+    if not isinstance(payload, dict):
+        return False
+    required = ("msg_uuid", "nickname", "content", "created_at")
+    missing = [field for field in required if not payload.get(field)]
+    if missing:
+        logger.error("归档消息缺少字段 %s，已丢弃: %r", missing, payload)
+        return False
+    return True
+
+
 def _process_batch(raws):
     """处理一批任务：消息按时间升序批量 INSERT IGNORE，其余逐条处理。
 
@@ -177,7 +189,7 @@ def _process_batch(raws):
     message_tasks = [
         t
         for t in tasks
-        if t.get("type") == "message" and isinstance(t.get("payload"), dict)
+        if t.get("type") == "message" and _is_valid_message(t.get("payload"))
     ]
 
     if message_tasks:

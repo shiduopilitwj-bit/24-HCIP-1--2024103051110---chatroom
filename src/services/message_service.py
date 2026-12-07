@@ -18,7 +18,7 @@ from datetime import datetime
 
 from config import Config
 from db import MySQLUnavailable, get_redis, query_all
-from services import archive_worker
+from services import ai_service, archive_worker
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +220,10 @@ def send_message(nickname, content):
             "error": "相同内容发送过于频繁，请 %d 秒后再试" % ttl,
             "ttl": ttl,
         }
+
+    # 命中 @AI 时异步触发 AI 回复：只做一次 Redis 冷却判断后立即返回，
+    # 大模型调用在后台线程中进行，不影响发送接口响应时间。
+    ai_service.trigger(nickname, content)
 
     return {"ok": True, "message": payload}
 

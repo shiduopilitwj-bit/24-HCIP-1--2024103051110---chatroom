@@ -145,6 +145,7 @@ def create_app():
             messages=messages,
             online=online,
             persistent_ok=health_service.persistent_available(),
+            ai_bot=Config.AI_BOT_NAME,
         )
 
     @app.route("/api/messages")

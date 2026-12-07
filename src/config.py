@@ -77,3 +77,21 @@ class Config:
     RATE_LIMIT_SECONDS = 120
     CONTENT_MAX_LEN = 500
     NICKNAME_MAX_LEN = 32
+
+    # ---------- AI 助手（大模型 API，兼容 OpenAI 格式） ----------
+    # 密钥只能来自 .env，未配置时 AI 功能自动降级
+    AI_API_KEY = os.getenv("AI_API_KEY", "")
+    AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.deepseek.com/v1")
+    AI_MODEL = os.getenv("AI_MODEL", "deepseek-chat")
+    AI_BOT_NAME = os.getenv("AI_BOT_NAME", "AI助手")
+    # 触发前缀（不区分大小写）
+    AI_TRIGGER_PREFIX = "@ai"
+    # 冷却限流：同一用户每 15 秒最多触发一次 AI 回复
+    AI_COOLDOWN_KEY_PREFIX = "chat:ai_cooldown:"
+    AI_COOLDOWN_SECONDS = _to_int("AI_COOLDOWN_SECONDS", 15)
+    # 调用大模型的超时时间（秒）
+    AI_TIMEOUT = _to_int("AI_TIMEOUT", 15)
+    # 作为上下文传入的最近聊天记录条数
+    AI_CONTEXT_SIZE = _to_int("AI_CONTEXT_SIZE", 10)
+    # AI 回复长度上限（字）
+    AI_MAX_REPLY_LEN = _to_int("AI_MAX_REPLY_LEN", 250)
