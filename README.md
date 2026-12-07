@@ -5,6 +5,7 @@
 - 存储组合：MySQL 8.0（权威持久层）+ Redis 5.0+（实时缓存与状态层）
 - 架构模式：分层单体架构 + 旁路缓存（Cache-Aside）+ 热冷分层存储
 - 写路径：单条 Lua 脚本原子写 Redis，后台 Worker 从 Redis 安全队列幂等归档到 MySQL（3 秒内落库，进程崩溃零丢失）
+- AI 助手：消息以 `@AI` 开头时异步调用大模型（OpenAI 兼容接口），Redis 冷却限流 15 秒，回复以「AI助手」身份走同一条归档链路
 
 ## 目录结构
 
@@ -24,7 +25,8 @@
 │   │   ├── message_service.py  # 热窗口、限流、回填、历史分页
 │   │   ├── online_service.py   # 在线集合 + 活跃 Hash + 清理
 │   │   ├── archive_worker.py   # 异步幂等归档队列
-│   │   └── health_service.py   # 持久层健康探测（降级提示）
+│   │   ├── health_service.py   # 持久层健康探测 + 架构监控指标
+│   │   └── ai_service.py       # @AI 触发、冷却限流、上下文过滤、异步回复
 │   └── templates/          # Jinja2 模板（base / login / chat / error）
 ├── tests/
 │   ├── rebuild_redis.py    # 故障重建 + 双库对账
@@ -65,6 +67,8 @@ cp .env.example .env        # macOS / Linux
 ```
 
 关键项：`MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DB`、`REDIS_HOST` / `REDIS_PORT`、`CHAT_PORT=5001`。
+AI 功能（可选）：`AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` / `AI_BOT_NAME`；未配置 `AI_API_KEY` 时自动降级提示，不影响正常聊天。
+**密钥只能写在 `.env`，`.env.example` 必须保持空值。**
 
 ### 4. 启动服务
 
@@ -97,6 +101,7 @@ python tests/bench_test.py
 | `chat:archive_queue` | List | 归档安全队列（待归档任务） | 不过期，消费后移除 |
 | `chat:archive_processing` | List | 归档处理中（`RPOPLPUSH` 取出即登记） | 不过期，成功后 `LREM` |
 | `chat:lock:refill` | String | 热窗口回源互斥锁 | TTL 3s |
+| `chat:ai_cooldown:<nickname>` | String | @AI 触发冷却标记 | TTL 15s |
 
 ## 接口一览
 
@@ -111,6 +116,8 @@ python tests/bench_test.py
 | `GET /api/online` | 在线昵称列表与人数 |
 | `GET /api/metrics` | 架构监控：热窗口长度、待归档队列、MySQL 已归档总数、持久层状态 |
 
+发送内容以 `@AI`（不区分大小写）开头时，会在消息写入 Redis 之后异步触发 AI 回复，接口不等待大模型返回。
+
 ## 验收对照表
 
 | 验收项 | 实现位置 | 说明 | 验证方式 |
@@ -123,6 +130,7 @@ python tests/bench_test.py
 | F6 历史翻页 | `services/message_service.py` | `/api/history?before_id=` 直接查 MySQL，主键 id 游标，每页 20 条，最早一页返回明确提示 | `bench_test.py` 第 6 项；页面点击“加载更早的消息” |
 | 归档可靠性 | `services/archive_worker.py` | Redis List 安全队列；Worker 启动时把 `processing` 残留任务搬回队列，进程被杀 / MySQL 宕机后零丢失追平 | 手动 `RPUSH` 任务到 `chat:archive_processing` 后重启服务 |
 | 架构监控 | `services/health_service.py`、`templates/chat.html` | `/api/metrics` 返回热窗口、归档队列、已归档总数、持久层状态；页面右上角可折叠【架构监控】卡片 | `bench_test.py` 第 7 项；页面右上角展开卡片 |
+| AI 群聊助手 | `services/ai_service.py`、`services/message_service.py` | `@AI` 触发异步回复；`SET chat:ai_cooldown:<昵称> 1 NX EX 15` 冷却限流；读热窗口最近 10 条作上下文并过滤降级/过期文案；回复截断 250 字，以「AI助手」身份写热窗口并入归档队列；未配置密钥 / 超时 / 异常自动发降级提示 | 页面点击【@AI 提问】发送；15 秒内连发两次观察无第二次回复；不配置 `AI_API_KEY` 观察降级提示 |
 | 故障降级 | `services/health_service.py`、模板 | MySQL 不可用时展示“持久层降级，历史消息暂不可查”，实时聊天继续 | 停掉 MySQL 后继续收发消息 |
 | 双库一致性 | `tests/rebuild_redis.py` | 清空 Redis 后从 MySQL 重建昵称与最近 200 条热消息，保留待归档任务，输出差异报告 | 运行脚本，要求差异为 0 |
 | 性能 | `tests/bench_test.py` | 发送接口 P95 < 100ms；消息落库时延 P95 < 3s；热窗口 ≤ 200 | 运行脚本查看报告 |
@@ -133,6 +141,8 @@ python tests/bench_test.py
    全部数据读写经由 `src/services/`。
 2. **禁止跨库直接双写**：请求线程只写 Redis（单条 Lua 脚本），MySQL 写入统一由 `archive_worker` 异步完成。
 3. **可解释性**：核心函数均配有中文注释（占位、Lua 原子脚本、安全队列、回源锁、id 游标、清理、归档、幂等）。
+4. **密钥安全**：`AI_API_KEY` 仅从 `.env` 读取，只用于服务端拼接 `Authorization` 头，
+   不出现在任何接口返回或模板中；`.env.example` 保持空值，`.env` 已被 `.gitignore` 忽略。
 
 ## 说明
 
@@ -141,4 +151,6 @@ python tests/bench_test.py
   进程崩溃不会丢任务；Worker 重启时自动把处理中残留任务搬回队列追平。
 - 入队用 `RPUSH`、出队用 `RPOPLPUSH`（LIFO），Worker 每轮抽干队列后按 `created_at` 升序排序再入库，
   以保证 MySQL 自增 id 与消息时间顺序一致（id 游标分页依赖该顺序）。
+- @AI 回复不阻塞发送接口：`trigger()` 只做一次 Redis 冷却判断即起后台线程，
+  大模型调用（最长 15 秒）在 `ai-reply` 线程内完成；AI 回复与用户消息共用同一条 `INSERT IGNORE` 归档链路。
 - 详细架构与数据流向见 [docs/architecture.md](docs/architecture.md)。
