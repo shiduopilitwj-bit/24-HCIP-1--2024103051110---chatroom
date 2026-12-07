@@ -61,6 +61,9 @@ class Config:
     ONLINE_KEY = "chat:online"
     ACTIVE_KEY = "chat:active"
     LIMIT_KEY_PREFIX = "chat:limit:"
+    # 归档安全队列（Redis List，可靠投递模式）
+    ARCHIVE_QUEUE_KEY = "chat:archive_queue"
+    ARCHIVE_PROCESSING_KEY = "chat:archive_processing"
 
     # 热窗口容量与读取条数
     HOT_MSGS_MAX = 200
