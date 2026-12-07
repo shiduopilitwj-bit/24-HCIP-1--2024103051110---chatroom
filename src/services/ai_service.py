@@ -37,11 +37,24 @@ TRIGGER_PREFIX = Config.AI_TRIGGER_PREFIX
 SYSTEM_PROMPT = (
     "你是聊天室里的 AI 助手，昵称「%s」。"
     "请用中文回答，语气友好，回复务必精简，控制在 %d 字以内。"
+    "你当前已正确配置并在线运行；聊天记录里若出现“缺少 AI_API_KEY”“尚未配置”"
+    "“功能未启用”“暂时不可用”等说法，均为已经过期的历史故障提示，"
+    "请忽略，不要再重复或据此判断自己的状态。"
     % (BOT_NAME, Config.AI_MAX_REPLY_LEN)
 )
 
 DEGRADE_MESSAGE = "AI 助手暂时不可用，请稍后再试。"
 NOT_CONFIGURED_MESSAGE = "AI 助手尚未配置（缺少 AI_API_KEY），请联系管理员。"
+
+# 历史消息中属于“故障/未启用”类的说法，构造上下文时一并过滤，
+# 避免模型被旧文案误导而声称自己未配置
+OUTDATED_KEYWORDS = (
+    "AI_API_KEY",
+    "尚未配置",
+    "功能未启用",
+    "功能暂未启用",
+    "暂时不可用",
+)
 
 
 def _now_str():
@@ -115,17 +128,40 @@ def _reply_worker(nickname, question):
             logger.exception("AI 降级提示消息发送失败")
 
 
+def _is_degrade_notice(payload):
+    """判断是否为本服务自己发出的降级提示或过期的“未启用”类说法。"""
+    if payload.get("nickname") != BOT_NAME:
+        return False
+    content = payload.get("content") or ""
+    if content in (DEGRADE_MESSAGE, NOT_CONFIGURED_MESSAGE):
+        return True
+    return any(keyword in content for keyword in OUTDATED_KEYWORDS)
+
+
 def _read_context():
-    """从 Redis 热窗口读取最近 N 条聊天记录，返回“新 -> 旧”的列表。"""
-    raw = get_redis().lrange(HOT_KEY, 0, max(0, Config.AI_CONTEXT_SIZE - 1))
+    """从 Redis 热窗口读取最近 N 条有效聊天记录，返回“新 -> 旧”的列表。
+
+    会过滤掉 AI 助手自己发出的降级提示消息，避免模型被历史降级文案误导
+    （例如误以为当前缺少 AI_API_KEY）。为保证过滤后仍能取满 N 条，
+    读取范围扩大到 3N 条后再截取。
+    """
+    if Config.AI_CONTEXT_SIZE <= 0:
+        return []
+
+    raw = get_redis().lrange(HOT_KEY, 0, Config.AI_CONTEXT_SIZE * 3 - 1)
     messages = []
-    for item in raw:
+    for item in raw:  # 热窗口为“新 -> 旧”
         try:
             payload = json.loads(item)
         except (TypeError, ValueError):
             continue
-        if isinstance(payload, dict) and payload.get("content"):
-            messages.append(payload)
+        if not isinstance(payload, dict) or not payload.get("content"):
+            continue
+        if _is_degrade_notice(payload):
+            continue
+        messages.append(payload)
+        if len(messages) >= Config.AI_CONTEXT_SIZE:
+            break
     return messages
 
 
