@@ -167,8 +167,8 @@ def create_app():
 
     @app.route("/api/history")
     def api_history():
-        """历史翻页接口：直接查询 MySQL，每页 20 条。"""
-        result = message_service.get_history(request.args.get("before"))
+        """历史翻页接口：直接查询 MySQL，按主键 id 游标分页，每页 20 条。"""
+        result = message_service.get_history(request.args.get("before_id"))
         return jsonify(result), (200 if result.get("ok") else 503)
 
     @app.route("/api/online")

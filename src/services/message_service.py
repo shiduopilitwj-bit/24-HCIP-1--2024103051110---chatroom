@@ -5,7 +5,7 @@
   刷新活跃时间 + RPUSH 归档队列”；
 - 读：优先读 Redis 热窗口；热窗口为空时，回源 MySQL 取“最近 200 条”回填
   （严禁全量灌入），之后仍只返回前 20 条；
-- 历史翻页：直接查询 MySQL，按 created_at 做 keyset 分页，每页 20 条。
+- 历史翻页：直接查询 MySQL，按主键 id 做游标分页，每页 20 条。
 """
 
 import hashlib
@@ -23,8 +23,12 @@ from services import archive_worker
 logger = logging.getLogger(__name__)
 
 HOT_KEY = Config.HOT_MSGS_KEY
-BACKFILL_LOCK = "chat:lock:backfill"
 BACKFILL_LIMIT = Config.HOT_MSGS_MAX  # 最多回填 200 条（热窗口容量）
+# 回源互斥锁：SET chat:lock:refill 1 NX EX 3，防止热窗口为空时并发回源击穿 MySQL
+REFILL_LOCK = Config.REFILL_LOCK_KEY
+REFILL_LOCK_TTL = Config.REFILL_LOCK_TTL
+# 未抢到锁时的等待次数（每次 0.1 秒）
+REFILL_WAIT_TIMES = 3
 
 
 def _now_str():
@@ -42,13 +46,14 @@ def _safe_load(raw):
 
 
 def _row_to_payload(row):
-    """把 MySQL 行转换为与 Redis 热窗口一致的 JSON 结构。"""
+    """把 MySQL 行转换为与 Redis 热窗口一致的 JSON 结构（附带主键 id 供游标分页）。"""
     created = row.get("created_at")
     if isinstance(created, datetime):
         created = created.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     elif created is not None:
         created = str(created)
     return {
+        "id": row.get("id"),
         "msg_uuid": row.get("msg_uuid"),
         "nickname": row.get("nickname"),
         "content": row.get("content"),
@@ -67,35 +72,47 @@ def _read_hot(limit):
     return messages
 
 
+def _load_recent_from_mysql(limit):
+    """从 MySQL 读取最近 limit 条消息（新 -> 旧）。
+
+    返回 None 表示 MySQL 不可用（持久层降级），返回 [] 表示确实没有数据。
+    """
+    try:
+        rows = query_all(
+            "SELECT id, msg_uuid, nickname, content, created_at "
+            "FROM messages ORDER BY id DESC LIMIT %s",
+            (limit,),
+        )
+    except MySQLUnavailable:
+        # 持久层降级：保持热窗口为空，实时聊天仍可继续
+        return None
+    return [_row_to_payload(row) for row in rows]
+
+
 def _backfill_hot_window():
     """热窗口为空时从 MySQL 回填最近 200 条，返回“新 -> 旧”列表。
 
-    使用 Redis 分布式锁避免并发请求同时回填导致重复数据。
+    使用 SET chat:lock:refill 1 NX EX 3 互斥锁：同一时刻只有一个请求回源并回填，
+    其余请求短暂等待后直接读热窗口，防止并发缓存击穿。
     """
     r = get_redis()
-    if not r.set(BACKFILL_LOCK, "1", nx=True, ex=10):
-        # 已有请求在回填，稍等后直接读热窗口即可
-        time.sleep(0.1)
-        return _read_hot(Config.RECENT_LIMIT)
+    if not r.set(REFILL_LOCK, "1", nx=True, ex=REFILL_LOCK_TTL):
+        # 未抢到锁：已有请求正在回源，等待其回填完成后直接读热窗口
+        for _ in range(REFILL_WAIT_TIMES):
+            time.sleep(0.1)
+            messages = _read_hot(Config.RECENT_LIMIT)
+            if messages:
+                return messages
+        # 仍未命中：只读回源兜底，不写缓存（回填由持锁者负责）
+        return _load_recent_from_mysql(Config.RECENT_LIMIT) or []
 
     try:
         if r.llen(HOT_KEY) > 0:
             return _read_hot(Config.RECENT_LIMIT)
 
-        try:
-            rows = query_all(
-                "SELECT msg_uuid, nickname, content, created_at "
-                "FROM messages ORDER BY created_at DESC, id DESC LIMIT %s",
-                (BACKFILL_LIMIT,),
-            )
-        except MySQLUnavailable:
-            # 持久层降级：保持热窗口为空，实时聊天仍可继续
+        payloads = _load_recent_from_mysql(BACKFILL_LIMIT)
+        if not payloads:
             return []
-
-        if not rows:
-            return []
-
-        payloads = [_row_to_payload(row) for row in rows]  # 新 -> 旧
 
         # 由旧到新依次 LPUSH，最终最新的消息位于表头（index 0）
         pipe = r.pipeline()
@@ -106,7 +123,7 @@ def _backfill_hot_window():
         logger.info("已从 MySQL 回填 %d 条消息到 Redis 热窗口", len(payloads))
         return payloads
     finally:
-        r.delete(BACKFILL_LOCK)
+        r.delete(REFILL_LOCK)
 
 
 def get_recent_messages(limit=Config.RECENT_LIMIT):
@@ -207,42 +224,52 @@ def send_message(nickname, content):
     return {"ok": True, "message": payload}
 
 
-def _normalize_before(before):
-    """校验翻页游标时间，非法格式回退为当前时间。"""
-    if not before:
-        return _now_str()
-    text = str(before).strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        except ValueError:
-            continue
-    return _now_str()
+def _normalize_before_id(before_id):
+    """校验翻页游标 id，非法或非正数返回 None（表示从最新一条开始）。"""
+    try:
+        value = int(str(before_id).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return value if value > 0 else None
 
 
-def get_history(before=None, page_size=Config.HISTORY_PAGE_SIZE):
-    """向上翻页：直接查询 MySQL，返回早于 before 的 20 条消息。
+def get_history(before_id=None, page_size=Config.HISTORY_PAGE_SIZE):
+    """向上翻页：直接查询 MySQL，按主键 id 做游标分页，每页 20 条。
 
-    返回 {"ok": True, "messages": [...], "has_more": bool}
+    before_id 为空时返回最新一页；否则返回 id 小于 before_id 的上一页。
+    返回 {"ok": True, "messages": [...], "has_more": bool,
+          "next_before_id": int|None, "earliest": bool, "tip": str}
       或 {"ok": False, "degraded": True, "error": "..."}
     """
-    cursor = _normalize_before(before)
+    cursor = _normalize_before_id(before_id)
     try:
         # 多取 1 条用于判断是否还有更早的数据
-        rows = query_all(
-            "SELECT msg_uuid, nickname, content, created_at "
-            "FROM messages WHERE created_at < %s "
-            "ORDER BY created_at DESC, id DESC LIMIT %s",
-            (cursor, page_size + 1),
-        )
+        if cursor is None:
+            rows = query_all(
+                "SELECT id, msg_uuid, nickname, content, created_at "
+                "FROM messages ORDER BY id DESC LIMIT %s",
+                (page_size + 1,),
+            )
+        else:
+            rows = query_all(
+                "SELECT id, msg_uuid, nickname, content, created_at "
+                "FROM messages WHERE id < %s ORDER BY id DESC LIMIT %s",
+                (cursor, page_size + 1),
+            )
     except MySQLUnavailable:
         logger.warning("MySQL 不可用，历史消息查询降级")
         return {"ok": False, "degraded": True, "error": "持久层降级，历史消息暂不可查"}
 
     has_more = len(rows) > page_size
     rows = rows[:page_size]
+    messages = [_row_to_payload(row) for row in rows]
     return {
         "ok": True,
-        "messages": [_row_to_payload(row) for row in rows],
+        "messages": messages,
         "has_more": has_more,
+        # 下一页游标：本页最小 id
+        "next_before_id": messages[-1]["id"] if messages else None,
+        # 已到最早一页时给出明确提示
+        "earliest": not has_more,
+        "tip": "" if has_more else "已经到最早的消息了",
     }

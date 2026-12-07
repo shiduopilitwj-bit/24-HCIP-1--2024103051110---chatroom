@@ -64,6 +64,9 @@ class Config:
     # 归档安全队列（Redis List，可靠投递模式）
     ARCHIVE_QUEUE_KEY = "chat:archive_queue"
     ARCHIVE_PROCESSING_KEY = "chat:archive_processing"
+    # 热窗口回源互斥锁（防止并发缓存击穿）
+    REFILL_LOCK_KEY = "chat:lock:refill"
+    REFILL_LOCK_TTL = 3
 
     # 热窗口容量与读取条数
     HOT_MSGS_MAX = 200

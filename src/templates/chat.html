@@ -73,7 +73,7 @@
   const toastEl = document.getElementById("toast");
 
   const seen = new Set();
-  let oldest = null;      // 当前已展示消息中最早的时间，作为翻页游标
+  let oldestId = null;    // 历史翻页游标：已加载的最小 MySQL 主键 id
   let hasMore = true;     // 是否还有更早的历史
   let sending = false;
 
@@ -171,9 +171,6 @@
   INITIAL.slice().reverse().forEach(function (msg) {
     renderMessage(msg, false);
   });
-  if (INITIAL.length) {
-    oldest = INITIAL[INITIAL.length - 1].created_at;
-  }
   if (!listEl.children.length) {
     const tip = document.createElement("div");
     tip.className = "empty-tip";
@@ -220,14 +217,14 @@
     }
   });
 
-  // ---------- 历史翻页（直接查 MySQL）----------
+  // ---------- 历史翻页（直接查 MySQL，按主键 id 游标）----------
   loadMoreBtn.addEventListener("click", async function () {
     if (!hasMore || loadMoreBtn.disabled) return;
     loadMoreBtn.disabled = true;
     loadMoreBtn.textContent = "加载中…";
 
     try {
-      const query = oldest ? "?before=" + encodeURIComponent(oldest) : "";
+      const query = oldestId ? "?before_id=" + encodeURIComponent(oldestId) : "";
       const resp = await fetch("/api/history" + query);
       if (resp.status === 401) {
         window.location.href = "/login?expired=1";
@@ -240,14 +237,9 @@
       }
 
       const messages = data.messages || [];
-      if (!messages.length) {
-        hasMore = false;
-        historyTip.classList.remove("hidden");
-        loadMoreBtn.textContent = "已到最早";
-        return;
+      if (data.next_before_id) {
+        oldestId = data.next_before_id;
       }
-
-      oldest = messages[messages.length - 1].created_at;
       hasMore = Boolean(data.has_more);
 
       const prevHeight = listEl.scrollHeight;
@@ -261,6 +253,8 @@
       if (emptyTip) emptyTip.remove();
 
       if (!hasMore) {
+        // 最早一页：展示后端返回的明确提示
+        historyTip.textContent = data.tip || "已经到最早的消息了";
         historyTip.classList.remove("hidden");
         loadMoreBtn.textContent = "已到最早";
       } else {
