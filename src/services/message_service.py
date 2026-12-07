@@ -1,7 +1,8 @@
 """消息服务：热窗口缓存、限流、历史分页与冷热分层回填。
 
 数据流（Cache-Aside + 热冷分层）：
-- 写：先 LPUSH 到 Redis 热窗口并 LTRIM 0 199，再投递异步归档任务写 MySQL；
+- 写：单条 Lua 脚本原子完成“限流占位 + LPUSH 热窗口 + LTRIM 0 199 +
+  刷新活跃时间 + RPUSH 归档队列”；
 - 读：优先读 Redis 热窗口；热窗口为空时，回源 MySQL 取“最近 200 条”回填
   （严禁全量灌入），之后仍只返回前 20 条；
 - 历史翻页：直接查询 MySQL，按 created_at 做 keyset 分页，每页 20 条。
@@ -10,6 +11,7 @@
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -115,8 +117,47 @@ def get_recent_messages(limit=Config.RECENT_LIMIT):
     return _backfill_hot_window()[:limit]
 
 
+# 发送链路的原子化 Lua 脚本：
+# 把“防刷屏占位 + 写热窗口 + 裁剪长度 + 刷新活跃时间 + 投递归档队列”
+# 合并为单次 EVAL 调用，Redis 单线程执行，天然不存在中间态与竞态。
+#
+# KEYS[1] chat:limit:<nickname>:<md5>   防刷屏标记
+# KEYS[2] chat:hot_msgs                 热窗口
+# KEYS[3] chat:active                   活跃时间 Hash
+# KEYS[4] chat:archive_queue            归档安全队列
+# ARGV[1] 限流秒数  ARGV[2] 热窗口容量  ARGV[3] 昵称
+# ARGV[4] 当前时间戳  ARGV[5] 热窗口消息 JSON  ARGV[6] 归档任务 JSON
+#
+# 返回 {1, 0} 表示发送成功；{0, ttl} 表示命中限流，ttl 为剩余秒数。
+SEND_LUA = """
+if redis.call('SET', KEYS[1], '1', 'NX', 'EX', tonumber(ARGV[1])) == false then
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then ttl = tonumber(ARGV[1]) end
+    return {0, ttl}
+end
+redis.call('LPUSH', KEYS[2], ARGV[5])
+redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[2]) - 1)
+redis.call('HSET', KEYS[3], ARGV[3], ARGV[4])
+redis.call('RPUSH', KEYS[4], ARGV[6])
+return {1, 0}
+"""
+
+_send_script = None
+_send_script_lock = threading.Lock()
+
+
+def _get_send_script():
+    """惰性注册 Lua 脚本（register_script 会自动使用 EVALSHA 缓存）。"""
+    global _send_script
+    if _send_script is None:
+        with _send_script_lock:
+            if _send_script is None:
+                _send_script = get_redis().register_script(SEND_LUA)
+    return _send_script
+
+
 def send_message(nickname, content):
-    """发送消息：校验 -> 限流 -> 写热窗口并裁剪 -> 异步归档。
+    """发送消息：校验 -> Lua 原子执行（限流 + 写热窗口 + 裁剪 + 活跃 + 入归档队列）。
 
     返回 {"ok": True, "message": {...}} 或 {"ok": False, "error": "...", "ttl": n}
     """
@@ -126,21 +167,12 @@ def send_message(nickname, content):
     if len(content) > Config.CONTENT_MAX_LEN:
         return {"ok": False, "error": "单条消息不能超过 %d 字" % Config.CONTENT_MAX_LEN}
 
-    r = get_redis()
+    # 消息写入归档队列后由后台 Worker 消费，这里确保 Worker 已启动
+    archive_worker.start_worker()
 
-    # 防刷屏：同一昵称 + 相同内容 120 秒内只允许发送一次。
-    # SET NX EX 单条命令完成“判断 + 占位 + 过期”，避免先读后写。
+    # 防刷屏标记 key：同一昵称 + 相同内容 120 秒内只允许发送一次
     digest = hashlib.md5(content.encode("utf-8")).hexdigest()
     limit_key = "%s%s:%s" % (Config.LIMIT_KEY_PREFIX, nickname, digest)
-    if not r.set(limit_key, "1", nx=True, ex=Config.RATE_LIMIT_SECONDS):
-        ttl = r.ttl(limit_key)
-        if not isinstance(ttl, int) or ttl < 0:
-            ttl = Config.RATE_LIMIT_SECONDS
-        return {
-            "ok": False,
-            "error": "相同内容发送过于频繁，请 %d 秒后再试" % ttl,
-            "ttl": ttl,
-        }
 
     payload = {
         "msg_uuid": uuid.uuid4().hex,
@@ -149,14 +181,28 @@ def send_message(nickname, content):
         "created_at": _now_str(),
     }
 
-    # 先写 Redis 热窗口并裁剪，保证实时性
-    pipe = r.pipeline()
-    pipe.lpush(HOT_KEY, json.dumps(payload, ensure_ascii=False))
-    pipe.ltrim(HOT_KEY, 0, Config.HOT_MSGS_MAX - 1)
-    pipe.execute()
+    archive_task = {"type": "message", "payload": payload}
 
-    # 再通过后台队列幂等归档到 MySQL（请求内不做跨库直接双写）
-    archive_worker.enqueue("message", payload)
+    # 单次 EVAL 原子完成全部写操作：要么全部生效，要么全部不生效
+    result = _get_send_script()(
+        keys=[limit_key, HOT_KEY, Config.ACTIVE_KEY, Config.ARCHIVE_QUEUE_KEY],
+        args=[
+            Config.RATE_LIMIT_SECONDS,
+            Config.HOT_MSGS_MAX,
+            nickname,
+            time.time(),
+            json.dumps(payload, ensure_ascii=False),
+            json.dumps(archive_task, ensure_ascii=False),
+        ],
+    )
+
+    allowed, ttl = int(result[0]), int(result[1])
+    if not allowed:
+        return {
+            "ok": False,
+            "error": "相同内容发送过于频繁，请 %d 秒后再试" % ttl,
+            "ttl": ttl,
+        }
 
     return {"ok": True, "message": payload}
 
