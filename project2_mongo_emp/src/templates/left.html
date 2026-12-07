@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}离职恢复 · 员工信息管理系统{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>离职员工（F5 · 软删除，可一键恢复）</h1>
+  <p class="muted">软删除只更新权威库 status 标记并写 Outbox 事件，数据保留在库中，列表不再展示。</p>
+  {% if employees %}
+  <table>
+    <thead>
+      <tr><th>工号</th><th>姓名</th><th>部门</th><th>最后更新</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+      {% for emp in employees %}
+      <tr>
+        <td>{{ emp.emp_no }}</td>
+        <td>{{ emp.name }}</td>
+        <td>{{ emp.dept_name }}</td>
+        <td class="muted">{{ emp.updated_at }}</td>
+        <td>
+          <form class="inline" method="post" action="{{ url_for('employee_restore', emp_no=emp.emp_no) }}">
+            <input type="hidden" name="version" value="{{ emp.version }}">
+            <input type="hidden" name="operator" value="web-admin">
+            <button class="btn small primary" type="submit">恢复为在职</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">当前没有离职员工</div>
+  {% endif %}
+</div>
+{% endblock %}

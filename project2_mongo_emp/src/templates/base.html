@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}员工信息管理系统{% endblock %}</title>
+  <style>
+    :root {
+      --bg: #f5f7fa;
+      --card: #ffffff;
+      --line: #e3e8ef;
+      --text: #1f2933;
+      --muted: #6b7785;
+      --primary: #2f6fed;
+      --danger: #d64545;
+      --ok: #1f9d55;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--line);
+      padding: 0 24px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    header .brand { font-weight: 700; font-size: 16px; }
+    header nav a { margin-right: 18px; color: var(--text); }
+    header nav a.active { color: var(--primary); font-weight: 600; }
+    main { max-width: 1100px; margin: 24px auto 60px; padding: 0 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 20px; margin: 0 0 14px; }
+    h2 { font-size: 16px; margin: 18px 0 10px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    th { color: var(--muted); font-weight: 600; background: #fafbfc; }
+    tbody tr:hover { background: #f7f9fc; }
+    .tag {
+      display: inline-block;
+      padding: 1px 8px;
+      margin: 0 6px 6px 0;
+      border-radius: 10px;
+      background: #eef3ff;
+      color: #2f4f9e;
+      font-size: 12px;
+    }
+    .tag.gray { background: #f0f1f3; color: var(--muted); }
+    .btn {
+      display: inline-block;
+      padding: 6px 14px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn:hover { border-color: var(--primary); color: var(--primary); text-decoration: none; }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn.danger { color: var(--danger); border-color: #f0c2c2; }
+    .btn.small { padding: 3px 9px; font-size: 12px; }
+    form.inline { display: inline; }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+    .filters label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+    input[type="text"], input[type="date"], input[type="number"], select, textarea {
+      padding: 6px 9px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      font-size: 13px;
+      font-family: inherit;
+      min-width: 140px;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea { min-height: 62px; width: 100%; resize: vertical; }
+    .grid { display: grid; grid-template-columns: 110px 1fr; gap: 8px 14px; }
+    .grid dt { color: var(--muted); }
+    .grid dd { margin: 0; }
+    .muted { color: var(--muted); }
+    .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; }
+    .flash.success { background: #e9f7ef; color: var(--ok); border: 1px solid #c6e9d4; }
+    .flash.error { background: #fdeeee; color: var(--danger); border: 1px solid #f3c9c9; }
+    .empty { padding: 26px; text-align: center; color: var(--muted); }
+    .pager { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
+    .pager .info { color: var(--muted); font-size: 12px; }
+    .status-active { color: var(--ok); font-weight: 600; }
+    .status-left { color: var(--muted); }
+    footer { text-align: center; color: var(--muted); font-size: 12px; padding: 20px 0 40px; }
+  </style>
+</head>
+<body>
+<header>
+  <span class="brand">员工信息管理系统</span>
+  <nav>
+    <a href="{{ url_for('employee_list') }}" class="{{ 'active' if request.endpoint == 'employee_list' else '' }}">员工列表</a>
+    <a href="{{ url_for('employee_create') }}" class="{{ 'active' if request.endpoint == 'employee_create' else '' }}">新增员工</a>
+    <a href="{{ url_for('dept_stats') }}" class="{{ 'active' if request.endpoint == 'dept_stats' else '' }}">部门统计</a>
+    <a href="{{ url_for('left_list') }}" class="{{ 'active' if request.endpoint == 'left_list' else '' }}">离职恢复</a>
+  </nav>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer>MySQL 权威主数据 · MongoDB 派生读库 · Outbox 事件驱动最终一致</footer>
+</body>
+</html>

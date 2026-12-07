@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}出错了 · 员工信息管理系统{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>出错了</h1>
+  <p>{{ message }}</p>
+  <a class="btn" href="{{ url_for('employee_list') }}">返回员工列表</a>
+</div>
+{% endblock %}

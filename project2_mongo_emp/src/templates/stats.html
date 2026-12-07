@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}部门统计 · 员工信息管理系统{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>部门统计报表（F6 · 直读 dept_stats 集合）</h1>
+  <p class="muted">数据由 Outbox Worker 聚合投影，页面直接读取，无需实时聚合计算。</p>
+  {% if rows %}
+  <table>
+    <thead>
+      <tr>
+        <th>部门</th>
+        <th>在职人数</th>
+        <th>平均薪资</th>
+        <th>最高薪资</th>
+        <th>最低薪资</th>
+        <th>更新时间</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.dept_name }}</td>
+        <td>{{ row.emp_count }}</td>
+        <td>{{ '%.2f'|format(row.avg_salary) }}</td>
+        <td>{{ '%.2f'|format(row.max_salary) }}</td>
+        <td>{{ '%.2f'|format(row.min_salary) }}</td>
+        <td class="muted">{{ row.updated_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">暂无统计数据（请确认 Worker 已启动并完成同步）</div>
+  {% endif %}
+</div>
+{% endblock %}

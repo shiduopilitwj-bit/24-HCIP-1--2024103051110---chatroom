@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}员工详情 · {{ emp.name }}{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>员工详情（F2 · 只读 MongoDB 派生库）</h1>
+  <dl class="grid">
+    <dt>工号</dt><dd>{{ emp.emp_no }}</dd>
+    <dt>姓名</dt><dd>{{ emp.name }}</dd>
+    <dt>部门</dt><dd>{{ emp.dept_name }}</dd>
+    <dt>薪资</dt><dd>{{ '%.2f'|format(emp.salary|float) }} 元</dd>
+    <dt>入职日期</dt><dd>{{ emp.hire_date }}</dd>
+    <dt>状态</dt>
+    <dd>
+      {% if emp.status == '在职' %}
+        <span class="status-active">在职</span>
+      {% else %}
+        <span class="status-left">离职</span>
+      {% endif %}
+    </dd>
+    <dt>投影版本</dt><dd class="muted">v{{ emp.version }}（MySQL 乐观锁版本）</dd>
+  </dl>
+
+  <h2>弹性档案</h2>
+  {% if emp.skills %}
+    <p><span class="muted">技能：</span>
+      {% for item in emp.skills %}<span class="tag">{{ item }}</span>{% endfor %}
+    </p>
+  {% endif %}
+  {% if emp.projects %}
+    <p><span class="muted">项目：</span>
+      {% for item in emp.projects %}<span class="tag gray">{{ item }}</span>{% endfor %}
+    </p>
+  {% endif %}
+  {% if emp.certificates %}
+    <p><span class="muted">证书：</span>
+      {% for item in emp.certificates %}<span class="tag">{{ item }}</span>{% endfor %}
+    </p>
+  {% endif %}
+  {% if not emp.skills and not emp.projects and not emp.certificates %}
+    <p class="muted">暂无技能 / 项目 / 证书信息（字段缺失时自动隐藏）。</p>
+  {% endif %}
+
+  <div style="margin-top:16px;">
+    <a class="btn" href="{{ url_for('employee_edit', emp_no=emp.emp_no) }}">编辑（走 MySQL 命令侧）</a>
+    {% if emp.status == '在职' %}
+      <form class="inline" method="post" action="{{ url_for('employee_delete', emp_no=emp.emp_no) }}">
+        <input type="hidden" name="version" value="{{ emp.version }}">
+        <input type="hidden" name="operator" value="web-admin">
+        <button class="btn danger" type="submit">软删除（标记离职）</button>
+      </form>
+    {% else %}
+      <form class="inline" method="post" action="{{ url_for('employee_restore', emp_no=emp.emp_no) }}">
+        <input type="hidden" name="version" value="{{ emp.version }}">
+        <input type="hidden" name="operator" value="web-admin">
+        <button class="btn" type="submit">恢复为在职</button>
+      </form>
+    {% endif %}
+    <a class="btn" href="{{ url_for('employee_list') }}">返回列表</a>
+  </div>
+</div>
+
+<div class="card">
+  <h2>最近操作日志（op_logs，TTL 自动过期）</h2>
+  {% if op_logs %}
+    <table>
+      <thead>
+        <tr><th>事件</th><th>操作人</th><th>时间</th></tr>
+      </thead>
+      <tbody>
+        {% for log in op_logs %}
+        <tr>
+          <td>{{ log.action }}</td>
+          <td>{{ log.operator }}</td>
+          <td class="muted">{{ log.created_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <div class="empty">暂无操作日志</div>
+  {% endif %}
+</div>
+{% endblock %}
