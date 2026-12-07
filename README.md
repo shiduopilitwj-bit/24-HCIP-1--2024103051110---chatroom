@@ -32,7 +32,8 @@
 │   ├── rebuild_redis.py    # 故障重建 + 双库对账
 │   └── bench_test.py       # 并发登录、热窗口、P95、落库时延压测
 └── docs/
-    └── architecture.md     # 架构说明、数据流向、表与 Key 清单
+    ├── architecture.md     # 架构说明、数据流向、表与 Key 清单
+    └── 代码解析.md          # 逐模块代码解析（答辩用）
 ```
 
 ## 运行步骤
@@ -154,3 +155,4 @@ python tests/bench_test.py
 - @AI 回复不阻塞发送接口：`trigger()` 只做一次 Redis 冷却判断即起后台线程，
   大模型调用（最长 15 秒）在 `ai-reply` 线程内完成；AI 回复与用户消息共用同一条 `INSERT IGNORE` 归档链路。
 - 详细架构与数据流向见 [docs/architecture.md](docs/architecture.md)。
+- 逐模块代码解析（含函数行号与设计意图）见 [docs/代码解析.md](docs/代码解析.md)。
