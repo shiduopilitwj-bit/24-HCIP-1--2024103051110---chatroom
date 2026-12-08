@@ -46,7 +46,7 @@ def _env_int(name, default):
 
 
 def mysql_connect():
-    """连接 MySQL（DictCursor，便于按字段取值）。"""
+    """连接 MySQL"""
     return pymysql.connect(
         host=os.getenv("MYSQL_HOST", "127.0.0.1"),
         port=_env_int("MYSQL_PORT", 3306),
@@ -73,7 +73,7 @@ def redis_connect():
 
 
 def _fmt_time(value):
-    """统一时间格式为毫秒精度字符串，与业务层写入格式一致。"""
+    """统一时间格式，与业务层写入格式一致。"""
     if isinstance(value, datetime):
         return value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     return str(value)
