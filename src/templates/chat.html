@@ -303,69 +303,43 @@
     }
   });
 
-  // ---------- 轮询：新消息 + 在线用户 ----------
-  async function pollMessages() {
+  // ---------- 轮询：一次 /api/poll 聚合拉取消息 + 在线 + 监控 ----------
+  function renderMetrics(data) {
+    if (!data) return;
+    mHot.textContent = data.hot_len + " / " + data.hot_max;
+    mQueue.textContent = data.archive_pending + "（处理中 " + data.archive_processing + "）";
+    mArchived.textContent = data.archived_total;
+    mPersistent.textContent = data.persistent_ok ? "正常" : "降级";
+    mPersistent.className = data.persistent_ok ? "ok" : "bad";
+    mUpdated.textContent = "更新于 " + data.updated_at;
+  }
+
+  async function pollAll() {
     try {
-      const resp = await fetch("/api/messages");
+      const resp = await fetch("/api/poll");
       if (resp.status === 401) {
         window.location.href = "/login?expired=1";
         return;
       }
       const data = await resp.json();
       if (!data.ok) return;
+
       if (data.messages && data.messages.length) {
         const emptyTip = listEl.querySelector(".empty-tip");
         if (emptyTip) emptyTip.remove();
       }
       appendIncoming(data.messages);
       setBanner(!data.persistent_ok);
+      renderOnline(data.online || { users: [], count: 0 });
+      renderMetrics(data.metrics);
     } catch (err) {
       /* 网络抖动忽略，下一轮继续 */
     }
   }
 
-  async function pollOnline() {
-    try {
-      const resp = await fetch("/api/online");
-      if (resp.status === 401) {
-        window.location.href = "/login?expired=1";
-        return;
-      }
-      const data = await resp.json();
-      if (data.ok) renderOnline(data);
-    } catch (err) {
-      /* 网络抖动忽略 */
-    }
-  }
+  window.setInterval(pollAll, 3000);
 
-  // ---------- 轮询：架构监控指标 ----------
-  async function pollMetrics() {
-    try {
-      const resp = await fetch("/api/metrics");
-      if (resp.status === 401) {
-        window.location.href = "/login?expired=1";
-        return;
-      }
-      const data = await resp.json();
-      if (!data.ok) return;
-      mHot.textContent = data.hot_len + " / " + data.hot_max;
-      mQueue.textContent = data.archive_pending + "（处理中 " + data.archive_processing + "）";
-      mArchived.textContent = data.archived_total;
-      mPersistent.textContent = data.persistent_ok ? "正常" : "降级";
-      mPersistent.className = data.persistent_ok ? "ok" : "bad";
-      mUpdated.textContent = "更新于 " + data.updated_at;
-    } catch (err) {
-      /* 网络抖动忽略，下一轮继续 */
-    }
-  }
-
-  window.setInterval(function () {
-    pollMessages();
-    pollOnline();
-    pollMetrics();
-  }, 3000);
-
-  pollMetrics();
+  pollAll();
 })();
 </script>
 {% endblock %}

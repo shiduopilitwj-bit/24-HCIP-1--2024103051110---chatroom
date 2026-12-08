@@ -31,6 +31,7 @@ from services import (  # noqa: E402
     health_service,
     message_service,
     online_service,
+    poll_service,
 )
 from services.archive_worker import start_worker  # noqa: E402
 
@@ -148,9 +149,18 @@ def create_app():
             ai_bot=Config.AI_BOT_NAME,
         )
 
+    @app.route("/api/poll")
+    def api_poll():
+        """聚合轮询接口：一次返回最近消息、在线用户、架构监控与持久层状态。
+
+        前端每 3 秒只调用这一个接口，替代原先的 /api/messages + /api/online + /api/metrics
+        三个请求（每轮少 2 次 HTTP 与 8 次鉴权相关的 Redis 命令）。
+        """
+        return jsonify(poll_service.snapshot())
+
     @app.route("/api/messages")
     def api_messages():
-        """轮询接口：返回最近 20 条消息与持久层健康状态。"""
+        """轮询接口（兼容保留）：返回最近 20 条消息与持久层健康状态。"""
         return jsonify(
             {
                 "ok": True,
@@ -174,13 +184,13 @@ def create_app():
 
     @app.route("/api/online")
     def api_online():
-        """在线用户接口：返回在线昵称列表与人数。"""
+        """在线用户接口（兼容保留）：返回在线昵称列表与人数。"""
         snapshot = online_service.get_online_snapshot()
         return jsonify({"ok": True, "users": snapshot["users"], "count": snapshot["count"]})
 
     @app.route("/api/metrics")
     def api_metrics():
-        """架构监控接口：热窗口长度、待归档队列长度、MySQL 已归档总数、持久层状态。"""
+        """架构监控接口（兼容保留）：热窗口长度、待归档队列长度、MySQL 已归档总数、持久层状态。"""
         return jsonify(health_service.metrics())
 
     @app.errorhandler(500)
