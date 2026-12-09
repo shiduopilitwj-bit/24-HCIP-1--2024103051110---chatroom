@@ -1,0 +1,8 @@
+GitHub 两人协作测试文件
+========================
+本文件由协作者 B 在 feature/bob-first-commit 分支创建，
+用于验证「接受邀请 → 建分支 → 提交 → Pull Request → 拥有者审核合并」的完整协作流程。
+
+角色：B（协作者）
+目标分支：main
+提交方式：Pull Request
