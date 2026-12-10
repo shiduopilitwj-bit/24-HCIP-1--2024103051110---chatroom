@@ -74,8 +74,8 @@ def _read_hot(limit):
 
 def _load_recent_from_mysql(limit):
     """从 MySQL 读取最近 limit 条消息（新 -> 旧）。
-
-    返回 None 表示 MySQL 不可用（持久层降级），返回 [] 表示确实没有数据。
+    返回 None 表示 MySQL 不可用（持久层降级），
+    返回 [] 表示确实没有数据。
     """
     try:
         rows = query_all(
@@ -91,8 +91,8 @@ def _load_recent_from_mysql(limit):
 
 def _backfill_hot_window():
     """热窗口为空时从 MySQL 回填最近 200 条，返回“新 -> 旧”列表。
-
     使用 SET chat:lock:refill 1 NX EX 3 互斥锁：同一时刻只有一个请求回源并回填，
+
     其余请求短暂等待后直接读热窗口，防止并发缓存击穿。
     """
     r = get_redis()
